@@ -4083,7 +4083,12 @@ class AIAgent:
             function_result,
             failed=failed,
         )
-        if decision.action in {"warn", "halt"}:
+        if decision.action == "strip":
+            # Loop-break layer: replace the real (still-failing) result with
+            # the synthetic system note so the model never sees the same
+            # error a second time. Turn continues (strip is not a halt).
+            function_result = append_toolguard_guidance(function_result, decision)
+        elif decision.action in {"warn", "halt"}:
             function_result = append_toolguard_guidance(function_result, decision)
         if decision.should_halt:
             self._set_tool_guardrail_halt(decision)
