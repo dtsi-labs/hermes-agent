@@ -10,11 +10,18 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
+import os
+import re
 from dataclasses import dataclass, field
 from typing import Any, Mapping
 
 from utils import safe_json_loads
 from agent.tool_result_classification import file_mutation_result_landed
+
+logger = logging.getLogger(__name__)
+
+LOOP_BREAK_ENV_VAR = "HERMES_TOOL_LOOP_GUARD"
 
 
 IDEMPOTENT_TOOL_NAMES = frozenset(
@@ -59,6 +66,22 @@ MUTATING_TOOL_NAMES = frozenset(
     }
 )
 
+# Default per-tool, per-turn call budgets (separate from
+# ``exact_failure_block_after``, which keys on tool+args signature).
+# Stateful tools that mutate buffered state get a tight budget so a model
+# that cannot reason out the recovery (PRD: grok-4.3 + memory "limit
+# exceeded") cannot spin past one initial attempt + one retry.
+DEFAULT_PER_TOOL_TURN_BUDGET: Mapping[str, int] = {
+    "memory": 2,
+}
+
+# Generic fail-safe applied to any tool without an explicit per-tool entry.
+# Sized so power tools (read_file, grep) can iterate freely within a single
+# user turn while still cutting off a runaway loop before the 44-call
+# pathology observed on 2026-05-26. Set to ``None`` to disable the
+# generic ceiling and rely solely on per-tool entries.
+DEFAULT_TURN_BUDGET_FALLBACK: int = 25
+
 
 @dataclass(frozen=True)
 class ToolCallGuardrailConfig:
@@ -77,6 +100,21 @@ class ToolCallGuardrailConfig:
     same_tool_failure_halt_after: int = 8
     no_progress_warn_after: int = 2
     no_progress_block_after: int = 5
+    # ── Loop-break layer (DTSI-26 — break tool retry loops on repeat error)
+    # Independent of ``hard_stop_enabled``: defaults ON so the legacy
+    # soft-warning behavior stays unchanged for users who rely on it,
+    # but a runaway "same error 44 times" loop is always cut off.
+    loop_break_enabled: bool = True
+    # Per-tool, per-turn call budget. Counter increments on every
+    # ``before_call`` so the cap covers attempts (not just completions).
+    per_tool_turn_budget: Mapping[str, int] = field(
+        default_factory=lambda: dict(DEFAULT_PER_TOOL_TURN_BUDGET)
+    )
+    # Fallback budget for tools without a per-tool entry. ``None`` disables.
+    default_turn_budget: int | None = DEFAULT_TURN_BUDGET_FALLBACK
+    # Halt after N consecutive identical failures from the same tool
+    # within a single user turn (regardless of args). PRD spec: 2.
+    same_error_block_after: int = 2
     idempotent_tools: frozenset[str] = field(default_factory=lambda: IDEMPOTENT_TOOL_NAMES)
     mutating_tools: frozenset[str] = field(default_factory=lambda: MUTATING_TOOL_NAMES)
 
@@ -94,6 +132,30 @@ class ToolCallGuardrailConfig:
             hard_stop_after = {}
 
         defaults = cls()
+
+        per_tool_raw = data.get("per_tool_turn_budget")
+        per_tool_budget: dict[str, int] = dict(defaults.per_tool_turn_budget)
+        if isinstance(per_tool_raw, Mapping):
+            for tool_name, raw_budget in per_tool_raw.items():
+                if not isinstance(tool_name, str):
+                    continue
+                parsed = _positive_int(raw_budget, 0)
+                if parsed >= 1:
+                    per_tool_budget[tool_name] = parsed
+                elif raw_budget in (0, "0", False):
+                    # Allow explicit disable per tool.
+                    per_tool_budget.pop(tool_name, None)
+
+        default_turn_budget_raw = data.get("default_turn_budget")
+        if default_turn_budget_raw is None:
+            default_turn_budget = defaults.default_turn_budget
+        elif default_turn_budget_raw in (0, "0", False, "false", "off", "none", "null"):
+            default_turn_budget = None
+        else:
+            default_turn_budget = _positive_int(
+                default_turn_budget_raw, defaults.default_turn_budget or 0,
+            ) or None
+
         return cls(
             warnings_enabled=_as_bool(data.get("warnings_enabled"), defaults.warnings_enabled),
             hard_stop_enabled=_as_bool(data.get("hard_stop_enabled"), defaults.hard_stop_enabled),
@@ -120,6 +182,14 @@ class ToolCallGuardrailConfig:
             no_progress_block_after=_positive_int(
                 hard_stop_after.get("idempotent_no_progress", data.get("no_progress_block_after")),
                 defaults.no_progress_block_after,
+            ),
+            loop_break_enabled=_as_bool(
+                data.get("loop_break_enabled"), defaults.loop_break_enabled,
+            ),
+            per_tool_turn_budget=per_tool_budget,
+            default_turn_budget=default_turn_budget,
+            same_error_block_after=_positive_int(
+                data.get("same_error_block_after"), defaults.same_error_block_after,
             ),
         )
 
@@ -233,13 +303,102 @@ class ToolCallGuardrailController:
         self._same_tool_failure_counts: dict[str, int] = {}
         self._no_progress: dict[ToolCallSignature, tuple[str, int]] = {}
         self._halt_decision: ToolGuardrailDecision | None = None
+        # ── Loop-break layer state (per user turn) ────────────────────
+        # call counters cover ATTEMPTS not completions — incremented on
+        # every ``before_call`` so a blocked tool still consumes from the
+        # budget, mirroring the model's intent.
+        self._tool_turn_calls: dict[str, int] = {}
+        # last error hash + consecutive identical-error count per tool
+        self._last_error_hash_by_tool: dict[str, str] = {}
+        self._same_error_count_by_tool: dict[str, int] = {}
+        # tools that have been stripped (removed from surface) this turn
+        self._stripped_this_turn: set[str] = set()
 
     @property
     def halt_decision(self) -> ToolGuardrailDecision | None:
         return self._halt_decision
 
+    def _loop_break_active(self) -> bool:
+        """Return True if the loop-break layer should fire this call.
+
+        Honors the config flag plus the ``HERMES_TOOL_LOOP_GUARD`` env var
+        (``0``/``off``/``false`` disables) — env wins so ops can roll back
+        without restarting / editing config.
+        """
+        env_override = os.environ.get(LOOP_BREAK_ENV_VAR)
+        if env_override is not None:
+            env_lowered = env_override.strip().lower()
+            if env_lowered in {"0", "false", "off", "no", "disabled"}:
+                return False
+            if env_lowered in {"1", "true", "on", "yes", "enabled"}:
+                return True
+        return self.config.loop_break_enabled
+
+    def _budget_for(self, tool_name: str) -> int | None:
+        explicit = self.config.per_tool_turn_budget.get(tool_name)
+        if explicit is not None:
+            try:
+                explicit_int = int(explicit)
+            except (TypeError, ValueError):
+                explicit_int = 0
+            return explicit_int if explicit_int >= 1 else None
+        return self.config.default_turn_budget
+
     def before_call(self, tool_name: str, args: Mapping[str, Any] | None) -> ToolGuardrailDecision:
         signature = ToolCallSignature.from_call(tool_name, _coerce_args(args))
+
+        # ── Loop-break: per-tool turn budget + stripped-tool short-circuit ──
+        # Runs ahead of the legacy hard-stop layer so the budget bites
+        # even when ``hard_stop_enabled`` is left at its False default.
+        if self._loop_break_active():
+            # Already-stripped tool: bounce with the system note, do NOT halt.
+            if tool_name in self._stripped_this_turn:
+                message = (
+                    f"{tool_name} was removed from your tool surface for this "
+                    "turn after repeated errors or budget exhaustion. Continue "
+                    "without it; do not call it again this turn."
+                )
+                decision = ToolGuardrailDecision(
+                    action="strip",
+                    code="tool_stripped_for_turn",
+                    message=message,
+                    tool_name=tool_name,
+                    signature=signature,
+                )
+                logger.warning(
+                    "tool_loop_guard: bounced stripped tool %s (model retried)",
+                    tool_name,
+                )
+                return decision
+
+            budget = self._budget_for(tool_name)
+            if budget is not None:
+                attempt_count = self._tool_turn_calls.get(tool_name, 0) + 1
+                self._tool_turn_calls[tool_name] = attempt_count
+                if attempt_count > budget:
+                    self._stripped_this_turn.add(tool_name)
+                    message = (
+                        f"{tool_name} per-turn call budget exhausted "
+                        f"({attempt_count - 1}/{budget} calls already made this turn). "
+                        "I have removed it from your tool surface for this turn. "
+                        "Continue without it; do NOT retry the same tool again "
+                        "this turn."
+                    )
+                    decision = ToolGuardrailDecision(
+                        action="strip",
+                        code="per_tool_turn_budget_exhausted",
+                        message=message,
+                        tool_name=tool_name,
+                        count=attempt_count,
+                        signature=signature,
+                    )
+                    logger.warning(
+                        "tool_loop_guard: per-turn budget exhausted for %s "
+                        "(attempt %d > budget %d) — stripping for rest of turn",
+                        tool_name, attempt_count, budget,
+                    )
+                    return decision
+
         if not self.config.hard_stop_enabled:
             return ToolGuardrailDecision(tool_name=tool_name, signature=signature)
 
@@ -294,6 +453,47 @@ class ToolCallGuardrailController:
         signature = ToolCallSignature.from_call(tool_name, args)
         if failed is None:
             failed, _ = classify_tool_failure(tool_name, result)
+
+        # ── Loop-break: same-error consecutive break ──────────────────
+        # Model-agnostic guard against the DTSI-26 memory-retry loop:
+        # if the same tool returns the same error message N times in a
+        # row (default 2 — initial + retry), strip its output for the
+        # rest of the turn and tell the model the tool was removed.
+        if self._loop_break_active() and failed:
+            error_hash = _error_text_hash(result)
+            prev_hash = self._last_error_hash_by_tool.get(tool_name)
+            if prev_hash == error_hash and error_hash:
+                same_count = self._same_error_count_by_tool.get(tool_name, 1) + 1
+            else:
+                same_count = 1
+            self._last_error_hash_by_tool[tool_name] = error_hash
+            self._same_error_count_by_tool[tool_name] = same_count
+            if same_count >= self.config.same_error_block_after:
+                self._stripped_this_turn.add(tool_name)
+                excerpt = _short_error_excerpt(result)
+                excerpt_part = f" ({excerpt!r})" if excerpt else ""
+                message = (
+                    f"The {tool_name} tool returned the same error {same_count} "
+                    f"times this turn{excerpt_part}. I have removed it from your "
+                    "tool surface for this turn. Continue without it; do not "
+                    "retry the same tool again this turn."
+                )
+                decision = ToolGuardrailDecision(
+                    action="strip",
+                    code="same_error_consecutive_strip",
+                    message=message,
+                    tool_name=tool_name,
+                    count=same_count,
+                    signature=signature,
+                )
+                logger.warning(
+                    "tool_loop_guard: stripping %s after %d consecutive identical errors",
+                    tool_name, same_count,
+                )
+                return decision
+        elif self._loop_break_active() and not failed:
+            self._last_error_hash_by_tool.pop(tool_name, None)
+            self._same_error_count_by_tool.pop(tool_name, None)
 
         if failed:
             exact_count = self._exact_failure_counts.get(signature, 0) + 1
@@ -392,7 +592,16 @@ def toolguard_synthetic_result(decision: ToolGuardrailDecision) -> str:
 
 
 def append_toolguard_guidance(result: str, decision: ToolGuardrailDecision) -> str:
-    """Append runtime guidance to the current tool result content."""
+    """Append runtime guidance to the current tool result content.
+
+    For ``warn`` / ``halt`` actions, appends a tagged guidance suffix.
+    For ``strip`` actions (loop-break layer), REPLACES the result with
+    the synthetic system note so the model never sees the original
+    failing payload a second time. ``allow`` / ``block`` actions are
+    passed through unchanged (callers handle those explicitly).
+    """
+    if decision.action == "strip" and decision.message:
+        return toolguard_synthetic_result(decision)
     if decision.action not in {"warn", "halt"} or not decision.message:
         return result
     label = "Tool loop hard stop" if decision.action == "halt" else "Tool loop warning"
@@ -443,6 +652,68 @@ def _result_hash(result: str | None) -> str:
     else:
         canonical = result or ""
     return _sha256(canonical)
+
+
+_ERROR_FIELD_KEYS: tuple[str, ...] = ("error", "message", "detail", "errors")
+
+
+def _error_text(result: Any) -> str:
+    """Extract a normalized error message from a tool result for hashing.
+
+    Returns lower-cased, whitespace-collapsed error text. Used by the
+    loop-break layer so two identical errors hash the same regardless of
+    surrounding metadata that may legitimately differ between calls (e.g.
+    request IDs, trace contexts).
+    """
+    if result is None:
+        return ""
+
+    parsed = safe_json_loads(result) if isinstance(result, str) else None
+    if isinstance(parsed, Mapping):
+        for key in _ERROR_FIELD_KEYS:
+            value = parsed.get(key)
+            if isinstance(value, str) and value.strip():
+                return _normalize_error_text(value)
+            if isinstance(value, list) and value:
+                first = value[0]
+                if isinstance(first, str) and first.strip():
+                    return _normalize_error_text(first)
+                if isinstance(first, Mapping):
+                    for sub_key in _ERROR_FIELD_KEYS:
+                        sub_value = first.get(sub_key)
+                        if isinstance(sub_value, str) and sub_value.strip():
+                            return _normalize_error_text(sub_value)
+        # Fall back to the parsed dict itself so unstructured payloads
+        # still get a stable hash within the same tool call.
+        try:
+            return _normalize_error_text(json.dumps(parsed, sort_keys=True, default=str))
+        except TypeError:
+            return ""
+
+    if isinstance(result, str):
+        first_line = result.strip().split("\n", 1)[0]
+        return _normalize_error_text(first_line)
+    return _normalize_error_text(str(result))
+
+
+def _normalize_error_text(text: str) -> str:
+    """Lower-case + whitespace-collapse for stable error hashing."""
+    if not text:
+        return ""
+    return re.sub(r"\s+", " ", text).strip().lower()
+
+
+def _error_text_hash(result: Any) -> str:
+    return _sha256(_error_text(result))
+
+
+def _short_error_excerpt(result: Any, max_len: int = 80) -> str:
+    text = _error_text(result)
+    if not text:
+        return ""
+    if len(text) > max_len:
+        return text[:max_len].rstrip() + "..."
+    return text
 
 
 def _as_bool(value: Any, default: bool) -> bool:
