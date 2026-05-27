@@ -4235,6 +4235,76 @@ def _preserve_env_ref_templates(current, raw, loaded_expanded=None):
     return current
 
 
+def _preserve_mcp_servers_env(normalized, raw_existing):
+    """Restore ``mcp_servers.<server>.env`` entries dropped during round-trip.
+
+    Background: regressions on 2026-05-24 and 2026-05-26 silently wiped a
+    user's ``mcp_servers.zone2-charts.env`` block (containing
+    ``${INTERVALS_ICU_API_KEY}`` passthroughs) after unrelated config writes,
+    causing chart-overlay tools to fail with "no intervals.icu credentials".
+    The strip went undetected until a feature broke days later. See Linear
+    issue DTSI-25 and Hermes upstream report for the incident history.
+
+    The fix is defensive: for any server that still exists in ``normalized``
+    but whose ``env`` keys have disappeared compared to ``raw_existing``, put
+    them back. Two cases:
+
+      1. ``env`` block was present in raw but is missing entirely from
+         normalized → restore the whole block from raw and emit a stderr
+         warning naming the server.
+      2. ``env`` block survives but lost some keys → restore the missing keys
+         (the surviving keys win — the round-trip may have intentionally
+         rotated a value, e.g. via ``hermes config set
+         mcp_servers.X.env.Y new-value``).
+
+    Servers that are missing entirely from ``normalized`` are NOT restored —
+    that's the legitimate ``hermes mcp remove`` codepath (see
+    ``_remove_mcp_server`` in ``mcp_config.py``) and undoing it would mask
+    real deletions.
+
+    The warning emits to stderr so it surfaces in CLI output (Story 4 in
+    DTSI-25). It cannot be silenced via env var; if dropping env keys is
+    intentional, the caller should write the change via a path that does
+    not go through ``save_config()`` (e.g. ``set_config_value`` for a
+    targeted nested write, or ``atomic_yaml_write`` on raw config).
+    """
+    if not isinstance(normalized, dict) or not isinstance(raw_existing, dict):
+        return normalized
+    raw_mcp = raw_existing.get("mcp_servers")
+    norm_mcp = normalized.get("mcp_servers")
+    if not isinstance(raw_mcp, dict) or not isinstance(norm_mcp, dict):
+        return normalized
+
+    for server_name, raw_server in raw_mcp.items():
+        if not isinstance(raw_server, dict):
+            continue
+        raw_env = raw_server.get("env")
+        if not isinstance(raw_env, dict) or not raw_env:
+            continue
+        norm_server = norm_mcp.get(server_name)
+        if not isinstance(norm_server, dict):
+            # Server was removed entirely — respect the deletion.
+            continue
+        norm_env = norm_server.get("env")
+        if not isinstance(norm_env, dict):
+            norm_server["env"] = copy.deepcopy(raw_env)
+            sys.stderr.write(
+                f"⚠️  hermes save_config: restored dropped env block for "
+                f"mcp_servers.{server_name} "
+                f"({len(raw_env)} key(s): {', '.join(sorted(raw_env.keys()))})\n"
+            )
+            continue
+        missing = [k for k in raw_env if k not in norm_env]
+        if missing:
+            for k in missing:
+                norm_env[k] = copy.deepcopy(raw_env[k])
+            sys.stderr.write(
+                f"⚠️  hermes save_config: restored dropped env keys for "
+                f"mcp_servers.{server_name}: {', '.join(missing)}\n"
+            )
+    return normalized
+
+
 def _normalize_root_model_keys(config: Dict[str, Any]) -> Dict[str, Any]:
     """Move stale root-level provider/base_url/context_length into model section.
 
@@ -4559,6 +4629,9 @@ def save_config(config: Dict[str, Any]):
                 raw_existing,
                 _LAST_EXPANDED_CONFIG_BY_PATH.get(str(config_path)),
             )
+            # Defensive: restore any ``mcp_servers.<server>.env`` entries that
+            # vanished during the round-trip (DTSI-25 regression history).
+            normalized = _preserve_mcp_servers_env(normalized, raw_existing)
 
         # Build optional commented-out sections for features that are off by
         # default or only relevant when explicitly configured.

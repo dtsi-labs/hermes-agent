@@ -37,10 +37,19 @@ def _mock_response(content="Hello", finish_reason="stop", tool_calls=None):
 
 
 def _make_agent(*tool_names: str, max_iterations: int = 10, config: dict | None = None) -> AIAgent:
+    # These runtime tests cover the LEGACY soft-warning + hard-stop layers
+    # in isolation. The DTSI-26 loop-break layer is ON by default but is
+    # exercised in tests/agent/test_tool_guardrails.py — opt it out here
+    # so legacy behavior is testable without interference.
+    effective_config = dict(config) if config else {}
+    guardrails_cfg = dict(effective_config.get("tool_loop_guardrails", {}))
+    guardrails_cfg.setdefault("loop_break_enabled", False)
+    effective_config["tool_loop_guardrails"] = guardrails_cfg
+
     with (
         patch("run_agent.get_tool_definitions", return_value=_make_tool_defs(*tool_names)),
         patch("run_agent.check_toolset_requirements", return_value={}),
-        patch("hermes_cli.config.load_config", return_value=config or {}),
+        patch("hermes_cli.config.load_config", return_value=effective_config),
         patch("run_agent.OpenAI"),
     ):
         agent = AIAgent(
