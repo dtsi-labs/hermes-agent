@@ -7,6 +7,7 @@ Handles: hermes gateway [run|start|stop|restart|status|install|uninstall|setup]
 import asyncio
 import logging
 import os
+import shlex
 import shutil
 import signal
 import subprocess
@@ -14,6 +15,7 @@ import sys
 import textwrap
 from dataclasses import dataclass
 from pathlib import Path
+from xml.sax.saxutils import escape as _xml_escape
 
 PROJECT_ROOT = Path(__file__).parent.parent.resolve()
 
@@ -2843,6 +2845,32 @@ def generate_launchd_plist() -> str:
         "<string>run</string>",
         "<string>--replace</string>",
     ])
+
+    # DTSI-27 — optional post-start hook (macOS ExecStartPost equivalent).
+    # When HERMES_POST_START_HOOK is set to an executable path, wrap Program
+    # in a bash -c that backgrounds the hook (nohup, detached stdio) before
+    # exec'ing the gateway. exec preserves the PID so KeepAlive + SIGTERM-on-
+    # stop flow through unchanged. macOS launchd has no native ExecStartPost
+    # — this bakes the wrapper pattern into the generator so the produced
+    # plist is self-contained (no external wrapper script) and the staleness
+    # check in launchd_plist_is_current() round-trips cleanly.
+    post_start_hook = os.environ.get("HERMES_POST_START_HOOK", "").strip()
+    if post_start_hook:
+        gateway_cmd_parts = [python_path, "-m", "hermes_cli.main"]
+        if profile_arg:
+            gateway_cmd_parts.extend(profile_arg.split())
+        gateway_cmd_parts.extend(["gateway", "run", "--replace"])
+        quoted_gateway_cmd = " ".join(shlex.quote(p) for p in gateway_cmd_parts)
+        quoted_hook = shlex.quote(post_start_hook)
+        bash_cmd = (
+            f"nohup {quoted_hook} </dev/null >/dev/null 2>&1 & "
+            f"exec {quoted_gateway_cmd}"
+        )
+        prog_args = [
+            "<string>/bin/bash</string>",
+            "<string>-c</string>",
+            f"<string>{_xml_escape(bash_cmd)}</string>",
+        ]
     prog_args_xml = "\n        ".join(prog_args)
 
     return f"""<?xml version="1.0" encoding="UTF-8"?>
