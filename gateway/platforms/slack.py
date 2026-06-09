@@ -52,6 +52,8 @@ from gateway.platforms.base import (
 
 logger = logging.getLogger(__name__)
 
+_CHAT_POST_MESSAGE_TIMEOUT_SECONDS = 25.0
+
 # ContextVar carrying the user_id of the slash-command invoker.
 # Set in _handle_slash_command, read in send() to match the correct
 # stashed response_url when multiple users issue commands on the same
@@ -791,23 +793,68 @@ class SlackAdapter(BasePlatformAdapter):
             # Controlled via platform config: gateway.slack.reply_broadcast
             broadcast = self.config.extra.get("reply_broadcast", False)
 
-            for i, chunk in enumerate(chunks):
-                kwargs = {
-                    "channel": chat_id,
-                    "text": chunk,
-                    "mrkdwn": True,
-                }
+            try:
+                total_chunks = len(chunks)
+                for i, chunk in enumerate(chunks):
+                    kwargs = {
+                        "channel": chat_id,
+                        "text": chunk,
+                        "mrkdwn": True,
+                    }
+                    if thread_ts:
+                        kwargs["thread_ts"] = thread_ts
+                        # Only broadcast the first chunk of the first reply
+                        if broadcast and i == 0:
+                            kwargs["reply_broadcast"] = True
+
+                    chunk_index = i + 1
+                    logger.info(
+                        "[Slack] chat_postMessage start channel=%s thread_ts=%s chunk=%d/%d chars=%d",
+                        chat_id,
+                        thread_ts or "-",
+                        chunk_index,
+                        total_chunks,
+                        len(chunk),
+                    )
+                    started_at = time.monotonic()
+                    try:
+                        last_result = await asyncio.wait_for(
+                            self._get_client(chat_id).chat_postMessage(**kwargs),
+                            timeout=_CHAT_POST_MESSAGE_TIMEOUT_SECONDS,
+                        )
+                    except asyncio.TimeoutError:
+                        logger.error(
+                            "[Slack] chat_postMessage timed out after %.1fs channel=%s thread_ts=%s chunk=%d/%d",
+                            _CHAT_POST_MESSAGE_TIMEOUT_SECONDS,
+                            chat_id,
+                            thread_ts or "-",
+                            chunk_index,
+                            total_chunks,
+                            exc_info=True,
+                        )
+                        return SendResult(
+                            success=False,
+                            error=(
+                                "chat_postMessage timed out after "
+                                f"{_CHAT_POST_MESSAGE_TIMEOUT_SECONDS:.1f}s"
+                            ),
+                        )
+
+                    sent_ts = last_result.get("ts") if last_result else None
+                    logger.info(
+                        "[Slack] chat_postMessage ok channel=%s thread_ts=%s chunk=%d/%d ts=%s elapsed=%.2fs",
+                        chat_id,
+                        thread_ts or "-",
+                        chunk_index,
+                        total_chunks,
+                        sent_ts or "-",
+                        time.monotonic() - started_at,
+                    )
+            finally:
+                # Clear Slack Assistant status even if chat.postMessage hangs,
+                # times out, or raises before returning a visible message.
                 if thread_ts:
-                    kwargs["thread_ts"] = thread_ts
-                    # Only broadcast the first chunk of the first reply
-                    if broadcast and i == 0:
-                        kwargs["reply_broadcast"] = True
-
-                last_result = await self._get_client(chat_id).chat_postMessage(**kwargs)
-
-            # Clear Slack Assistant status as soon as the final message is posted.
-            if thread_ts:
-                await self.stop_typing(chat_id)
+                    await self.stop_typing(chat_id)
 
             # Track the sent message ts so we can auto-respond to thread
             # replies without requiring @mention.
